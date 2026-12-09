@@ -1,0 +1,103 @@
+# Windows PowerShell 5.1, run elevated. No configuration changes or packet capture.
+[CmdletBinding()]
+param(
+ [string]$Server = 'sql31.mbank.pl',
+ [int]$Port = 1520,
+ [datetime]$Start = '2026-12-07T08:00:00',
+ [datetime]$End = '2026-12-07T08:35:00',
+ [string]$OutputRoot = 'C:\Temp\SQLManiak-RCA-Network',
+ [switch]$SkipClusterLog,
+ [switch]$SkipActiveProbes
+)
+$ErrorActionPreference='Stop'
+if($End -le $Start){throw 'End must be after Start'}
+$Out=Join-Path $OutputRoot ($env:COMPUTERNAME+'_'+(Get-Date -Format 'yyyyMMdd_HHmmss'))
+New-Item -ItemType Directory -Path $Out -Force | Out-Null
+$Issues=Join-Path $Out '00_collection_status.txt'
+function Note([string]$Message){ Add-Content -LiteralPath $Issues -Value ((Get-Date -Format o)+' '+$Message) -Encoding UTF8 }
+function Collect([string]$Name,[scriptblock]$Action){
+ Write-Host $Name
+ try { & $Action | Out-String -Width 4096 | Set-Content -LiteralPath (Join-Path $Out ($Name+'.txt')) -Encoding UTF8; Note "$Name OK" }
+ catch { Note "$Name ERROR: $($_.Exception.Message)" }
+}
+function Events([string]$Log,[string]$Name,[int[]]$Ids){
+ $f=@{LogName=$Log;StartTime=$Start;EndTime=$End}
+ if($Ids){$f.Id=$Ids}
+ try {
+  $e=@(Get-WinEvent -FilterHashtable $f -ErrorAction Stop | Sort-Object TimeCreated)
+  $e | Select-Object MachineName,TimeCreated,LogName,ProviderName,Id,LevelDisplayName,Message | Export-Csv -LiteralPath (Join-Path $Out ($Name+'.csv')) -NoTypeInformation -Encoding UTF8
+  $e | ForEach-Object {$_.ToXml()} | Set-Content -LiteralPath (Join-Path $Out ($Name+'_raw_xml.txt')) -Encoding UTF8
+  Note "$Name OK: $($e.Count) events"
+ } catch { if($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*'){Note "$Name NO MATCHING EVENTS (not proof of absence)"}else{Note "$Name ERROR: $($_.Exception.Message)"} }
+}
+Collect '01_context' { Get-Date -Format o; Get-TimeZone; hostname; "Target=$Server Port=$Port Start=$Start End=$End"; Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,LastBootUpTime | Format-List }
+Collect '02_ip_config' { Get-NetIPConfiguration -Detailed | Format-List *; Get-NetIPAddress | Format-Table -AutoSize; Get-NetRoute | Format-Table -AutoSize }
+Collect '03_dns_config' { Get-DnsClientServerAddress | Format-Table -AutoSize; Get-DnsClientCache | Where-Object Entry -EQ $Server | Format-List *; Get-Content "$env:SystemRoot\System32\drivers\etc\hosts" }
+if(!$SkipActiveProbes){
+ Collect '04_dns_current' { Resolve-DnsName $Server -Type A; Resolve-DnsName $Server -Type AAAA -ErrorAction Continue }
+ Collect '05_tcp_probe_current' { Test-NetConnection -ComputerName $Server -Port $Port -InformationLevel Detailed | Format-List *; foreach($ip in @(Resolve-DnsName $Server -Type A | Where-Object IPAddress | Select-Object -ExpandProperty IPAddress -Unique)){ Test-NetConnection -ComputerName $ip -Port $Port -InformationLevel Detailed | Format-List * } }
+}
+Collect '06_tcp_current' { $c=Get-NetTCPConnection; $c | Group-Object State | Sort-Object Count -Descending | Format-Table Count,Name; $c | Where-Object {$_.LocalPort -eq $Port} | Group-Object State | Format-Table Count,Name; $c | Where-Object {$_.LocalPort -eq $Port -and $_.State -eq 'Listen'} | Format-List *; $c | Where-Object {$_.LocalPort -eq $Port -and $_.State -eq 'Established'} | Group-Object RemoteAddress | Sort-Object Count -Descending | Format-Table Count,Name }
+Collect '07_tcp_cumulative' { netstat -s -p tcp; netstat -s -p tcpv6; netsh int ipv4 show dynamicport tcp; netsh int ipv6 show dynamicport tcp; netsh int tcp show global; Get-NetTCPSetting | Format-List * }
+Collect '08_adapters' { Get-NetAdapter -IncludeHidden | Format-List * }
+Collect '09_adapter_statistics' { Get-NetAdapterStatistics | Format-List * }
+Collect '10_rss' { Get-NetAdapterRss | Format-List * }
+Collect '11_advanced_properties' { Get-NetAdapterAdvancedProperty | Format-Table -AutoSize }
+Collect '12_offload' { Get-NetOffloadGlobalSetting | Format-List *; Get-NetAdapterRsc | Format-List * }
+Collect '13_neighbor_cache' { Get-NetNeighbor | Format-Table -AutoSize }
+Collect '14_audit_policy_current' { auditpol /get /category:* }
+Events 'System' '15_system_history' @()
+Events 'Application' '16_application_history' @()
+Events 'Security' '17_security_network_history' @(5152,5155,5157,5159,4719,4946,4947,4948,4950,4954,5447,5448,5449,5450)
+$pattern='TCPIP|NDIS|DNS.Client|NetworkProfile|NetworkConnectivity|Firewall|WFP|FailoverClustering|Schannel|Wired-AutoConfig|NCSI|NetAdapter'
+$logs=@(Get-WinEvent -ListLog * -ErrorAction SilentlyContinue | Where-Object {$_.LogName -match $pattern})
+$logs | Select-Object LogName,IsEnabled,RecordCount,LastWriteTime,MaximumSizeInBytes,LogMode | Export-Csv -LiteralPath (Join-Path $Out '18_channel_inventory.csv') -NoTypeInformation -Encoding UTF8
+foreach($log in $logs){
+ if(!$log.IsEnabled){Note "Channel disabled now: $($log.LogName)";continue}
+ if($log.LogType -in @('Analytical','Debug')){Note "Analytical/Debug channel skipped: $($log.LogName)";continue}
+ $safe=$log.LogName -replace '[^a-zA-Z0-9._-]','_'
+ Events $log.LogName ('19_'+$safe) @()
+}
+if(Get-Module -ListAvailable -Name FailoverClusters){
+ try{
+ Import-Module FailoverClusters -ErrorAction Stop
+ Collect '20_cluster_current' { Get-ClusterNode | Format-Table -AutoSize; Get-ClusterGroup | Format-Table -AutoSize; Get-ClusterResource | Format-Table Name,ResourceType,OwnerGroup,OwnerNode,State -AutoSize; Get-ClusterNetwork | Format-List *; Get-ClusterNetworkInterface | Format-List * }
+ Collect '21_cluster_ip_name_parameters' { Get-ClusterResource | Where-Object ResourceType -In @('IP Address','IPv6 Address','Network Name','Distributed Network Name') | ForEach-Object { $_.Name; $_ | Get-ClusterParameter | Format-Table -AutoSize } }
+ if(!$SkipClusterLog){
+  try{
+   $minutes=[int][Math]::Max(1,[Math]::Ceiling(((Get-Date)-$Start).TotalMinutes)+5)
+   $clusterDir=Join-Path $Out '22_cluster_logs'; New-Item -ItemType Directory -Path $clusterDir -Force | Out-Null
+   Get-ClusterLog -TimeSpan $minutes -UseLocalTime -Destination $clusterDir | Out-File (Join-Path $Out '22_cluster_log_result.txt')
+   # Filter by date and hour/minute; retain full generated logs as evidence.
+   $minutePattern=@(); for($t=$Start.AddSeconds(-$Start.Second);$t -le $End;$t=$t.AddMinutes(1)){ $minutePattern += [regex]::Escape($t.ToString('yyyy/MM/dd-HH:mm')); $minutePattern += [regex]::Escape($t.ToString('yyyy-MM-dd HH:mm')) }
+   $timeRx=$minutePattern -join '|'
+   $keyword='Network Name|IP Address|Duplicate|Unreachable|NetFT|Route|IsAlive|LooksAlive|Timeout|Offline|1520|TCP|DNS|ARP'
+   Get-ChildItem -LiteralPath $clusterDir -File | Select-String -Pattern $timeRx | Where-Object Line -Match $keyword | Out-File -Width 4096 (Join-Path $Out '23_cluster_candidates.txt') -Encoding UTF8
+   Note 'Cluster logs generated; candidate filter depends on timestamp format; inspect full logs if empty.'
+  }catch{Note "Cluster log ERROR: $($_.Exception.Message)"}
+ }
+ }catch{Note "Cluster module ERROR: $($_.Exception.Message)"}
+}else{Note 'FailoverClusters module not installed; cluster checks skipped.'}
+Collect '24_sql_services_and_xel_inventory' {
+ $services=Get-CimInstance Win32_Service | Where-Object {$_.Name -eq 'MSSQLSERVER' -or $_.Name -like 'MSSQL$*' -or $_.Name -like 'SQLAgent$*' -or $_.Name -eq 'SQLSERVERAGENT'}
+ $services | Select-Object Name,State,StartName,PathName,ProcessId | Format-List
+ $key='HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL'
+ if(Test-Path $key){
+  $ids=Get-ItemProperty $key
+  foreach($p in $ids.PSObject.Properties | Where-Object Name -NotMatch '^PS'){
+   $params="HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$($p.Value)\MSSQLServer\Parameters"
+   if(Test-Path $params){
+    $argsReg=Get-ItemProperty $params
+    foreach($a in $argsReg.PSObject.Properties | Where-Object Name -Match '^SQLArg\d+$'){
+     if([string]$a.Value -match '^-e(.+)$'){
+      $dir=Split-Path ($Matches[1].Trim('"')) -Parent
+      "Instance=$($p.Name) ErrorLogDirectory=$dir"
+      if(Test-Path $dir){Get-ChildItem -LiteralPath $dir -File -Filter '*.xel' | Where-Object Name -Match 'system_health|SQLDIAG' | Select-Object FullName,Length,CreationTime,LastWriteTime | Format-Table -AutoSize}
+     }
+    }
+   }
+  }
+ }
+}
+Note 'Completed. Current counters/configuration are not historical. Empty logs may reflect retention or disabled auditing.'
+Write-Host "Results: $Out"
